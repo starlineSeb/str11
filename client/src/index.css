@@ -8964,3 +8964,7 @@ button,
   color: #52525b;
   margin: 0;
 }
+
+[data-sonner-toaster] {
+  z-index: 9999 !important;
+}

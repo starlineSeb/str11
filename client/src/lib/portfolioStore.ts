@@ -264,6 +264,9 @@ const PORTFOLIO_UPDATE_EVENT = "starline:portfolio-updated";
 const CONVEX_CUSTOM_INDEX_SECTION = "custom_sections_index";
 const CONVEX_CUSTOM_ITEMS_PREFIX = "custom_page_";
 
+// Guards against in-flight mutations being overwritten by a concurrent read query
+let pendingMutationCount = 0;
+
 function safeParse<T>(raw: string | null, fallback: T): T {
   if (!raw) return fallback;
   try {
@@ -329,6 +332,7 @@ async function pushToConvexCloud<T>(
     };
   }
 
+  pendingMutationCount += 1;
   try {
     const response = await fetch(`${convexUrl}/api/mutation`, {
       method: "POST",
@@ -352,6 +356,8 @@ async function pushToConvexCloud<T>(
     return { ok: false, error: payload?.errorMessage || "Convex mutation error" };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "Network error" };
+  } finally {
+    pendingMutationCount = Math.max(0, pendingMutationCount - 1);
   }
 }
 
@@ -376,8 +382,24 @@ export async function syncPortfoliosFromConvex(): Promise<{
     ]);
 
     let changed = false;
-    if (remoteCustomIndex !== null) {
-      window.localStorage.setItem(CUSTOM_SECTIONS_INDEX_KEY, JSON.stringify(remoteCustomIndex));
+    if (remoteCustomIndex !== null && pendingMutationCount === 0) {
+      const localSections = getCustomSections();
+      const now = Date.now();
+      const mergedMap = new Map<string, CustomPortfolioSection>();
+      for (const sec of remoteCustomIndex) {
+        mergedMap.set(sec.slug, sec);
+      }
+      // Preserve any newly created local sections from the last 60s that haven't round-tripped yet
+      for (const sec of localSections) {
+        if (!mergedMap.has(sec.slug) && now - (sec.createdAt || 0) < 60_000) {
+          mergedMap.set(sec.slug, sec);
+        }
+      }
+      const finalSections =
+        remoteCustomIndex.length > 0 || localSections.length === 0
+          ? Array.from(mergedMap.values())
+          : localSections;
+      window.localStorage.setItem(CUSTOM_SECTIONS_INDEX_KEY, JSON.stringify(finalSections));
       changed = true;
     }
     if (remotePhotos && remotePhotos.length > 0) {
@@ -415,14 +437,28 @@ export async function syncCustomSectionFromConvex(slug: string): Promise<{
         pullFromConvexCloud<CustomPortfolioItem>(`${CONVEX_CUSTOM_ITEMS_PREFIX}${normalizedSlug}`)
       ]);
 
-      if (remoteIndex !== null) {
-        window.localStorage.setItem(CUSTOM_SECTIONS_INDEX_KEY, JSON.stringify(remoteIndex));
-      }
-      if (remoteItems !== null) {
+      if (remoteIndex !== null && pendingMutationCount === 0) {
+        const localSections = getCustomSections();
+        const mergedMap = new Map<string, CustomPortfolioSection>();
+        for (const sec of localSections) {
+          mergedMap.set(sec.slug, sec);
+        }
+        for (const sec of remoteIndex) {
+          mergedMap.set(sec.slug, sec);
+        }
         window.localStorage.setItem(
-          `${CUSTOM_ITEMS_PREFIX}${normalizedSlug}`,
-          JSON.stringify(remoteItems)
+          CUSTOM_SECTIONS_INDEX_KEY,
+          JSON.stringify(Array.from(mergedMap.values()))
         );
+      }
+      if (remoteItems !== null && pendingMutationCount === 0) {
+        const localItems = getCustomSectionItems(normalizedSlug);
+        if (remoteItems.length > 0 || localItems.length === 0) {
+          window.localStorage.setItem(
+            `${CUSTOM_ITEMS_PREFIX}${normalizedSlug}`,
+            JSON.stringify(remoteItems)
+          );
+        }
       }
       window.dispatchEvent(new CustomEvent(PORTFOLIO_UPDATE_EVENT));
     } catch {
@@ -511,7 +547,7 @@ export function saveCustomSectionItems(
   return pushToConvexCloud(`${CONVEX_CUSTOM_ITEMS_PREFIX}${normalized}`, items);
 }
 
-export async function createCustomPortfolioSection(input: {
+export function createCustomPortfolioSection(input: {
   title: string;
   navLabel?: string;
   kicker?: string;
@@ -519,34 +555,33 @@ export async function createCustomPortfolioSection(input: {
   heroImage?: string;
   layoutMode: "portrait" | "widescreen";
   categoriesInput?: string;
-}): Promise<{
+}): {
   success: boolean;
   section?: CustomPortfolioSection;
   error?: string;
-}> {
+} {
   const cleanTitle = input.title.trim();
   if (!cleanTitle) {
     return { success: false, error: "Please enter a title for the new portfolio page." };
   }
 
-  const slug = slugifySectionName(input.navLabel?.trim() || cleanTitle);
-  if (!slug || slug.length < 2) {
-    return { success: false, error: "Please enter a valid page name (at least 2 letters)." };
+  const derivedNavLabel =
+    input.navLabel && input.navLabel.trim().length >= 2
+      ? input.navLabel.trim()
+      : cleanTitle.replace(/\bportfolio\b/gi, "").trim() || cleanTitle;
+
+  let slug = slugifySectionName(cleanTitle);
+  if (!slug) {
+    slug = slugifySectionName(derivedNavLabel) || `collection-${Date.now().toString(36)}`;
   }
 
   if (RESERVED_PORTFOLIO_SLUGS.has(slug)) {
-    return {
-      success: false,
-      error: `"${slug}" is a reserved system route. Please choose a different page name.`
-    };
+    slug = `${slug}-collection`;
   }
 
   const existing = getCustomSections();
   if (existing.some((s) => s.slug === slug)) {
-    return {
-      success: false,
-      error: `A portfolio page with URL "/portfolio/${slug}" already exists.`
-    };
+    slug = `${slug}-${existing.length + 1}`;
   }
 
   const parsedCategories = (input.categoriesInput || "")
@@ -562,9 +597,9 @@ export async function createCustomPortfolioSection(input: {
   const newSection: CustomPortfolioSection = {
     id: `sec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     slug,
-    navLabel: (input.navLabel?.trim() || cleanTitle).slice(0, 32),
+    navLabel: derivedNavLabel.slice(0, 32),
     title: cleanTitle,
-    kicker: (input.kicker?.trim() || `STARLINE ATELIER // ${cleanTitle.toUpperCase()}`).slice(
+    kicker: (input.kicker?.trim() || `STARLINE ATELIER // ${derivedNavLabel.toUpperCase()}`).slice(
       0,
       80
     ),
@@ -580,8 +615,8 @@ export async function createCustomPortfolioSection(input: {
   };
 
   const updatedSections = [...existing, newSection];
-  saveCustomSectionItems(slug, []);
-  await saveCustomSections(updatedSections);
+  void saveCustomSectionItems(slug, []);
+  void saveCustomSections(updatedSections);
 
   return { success: true, section: newSection };
 }
@@ -720,18 +755,9 @@ export function processUploadedImageFile(file: File): Promise<string> {
         ctx.imageSmoothingQuality = "high";
         ctx.drawImage(img, 0, 0, width, height);
 
-        const optimizedDataUrl = canvas.toDataURL("image/jpeg", 0.84);
-        canvas.toBlob(
-          (blob) => {
-            if (!blob) {
-              resolve(optimizedDataUrl);
-              return;
-            }
-            void uploadBlobToConvexStorage(blob, optimizedDataUrl).then(resolve);
-          },
-          "image/jpeg",
-          0.84
-        );
+        // Resolve immediately for zero-latency UI, while Convex syncs asynchronously
+        const optimizedDataUrl = canvas.toDataURL("image/jpeg", 0.82);
+        resolve(optimizedDataUrl);
       };
       img.src = dataUrl;
     };

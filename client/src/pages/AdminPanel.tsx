@@ -82,6 +82,7 @@ export default function AdminPanel() {
 
   // Create New Portfolio Page / Section modal state
   const [isNewSectionModalOpen, setIsNewSectionModalOpen] = useState(false);
+  const [newSectionError, setNewSectionError] = useState<string | null>(null);
   const [newSectionForm, setNewSectionForm] = useState<{
     title: string;
     navLabel: string;
@@ -270,7 +271,6 @@ export default function AdminPanel() {
           ? prev.category
           : defaultCat
       }));
-      void syncCustomSectionFromConvex(activeCustomSection.slug);
     }
   }, [activeSection, activeCustomSection?.slug]);
 
@@ -331,12 +331,16 @@ export default function AdminPanel() {
     toast.success("Atelier Master Passcode updated.");
   };
 
-  // Create New Portfolio Section Handler
-  const handleCreateNewSection = async (e: React.FormEvent) => {
+  // Create New Portfolio Section Handler (Synchronous & Instantaneous)
+  const handleCreateNewSection = (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await createCustomPortfolioSection(newSectionForm);
+    setNewSectionError(null);
+
+    const res = createCustomPortfolioSection(newSectionForm);
     if (!res.success || !res.section) {
-      toast.error(res.error || "Could not create portfolio section.");
+      const msg = res.error || "Could not create portfolio section.";
+      setNewSectionError(msg);
+      toast.error(msg);
       return;
     }
 
@@ -2375,10 +2379,10 @@ export default function AdminPanel() {
                       value={newSectionForm.title}
                       onChange={(e) => {
                         const val = e.target.value;
+                        setNewSectionError(null);
                         setNewSectionForm((prev) => ({
                           ...prev,
-                          title: val,
-                          navLabel: prev.navLabel ? prev.navLabel : val.replace(/portfolio/i, "").trim()
+                          title: val
                         }));
                       }}
                       className="admin-input"
@@ -2388,14 +2392,20 @@ export default function AdminPanel() {
                   </div>
 
                   <div className="admin-field">
-                    <label className="admin-label">NAVBAR MENU LABEL (SHORT)</label>
+                    <label className="admin-label">NAVBAR MENU LABEL (OPTIONAL)</label>
                     <input
                       type="text"
-                      placeholder="e.g. Bridal Editorial"
-                      value={newSectionForm.navLabel}
-                      onChange={(e) =>
-                        setNewSectionForm((prev) => ({ ...prev, navLabel: e.target.value }))
+                      placeholder={
+                        newSectionForm.title
+                          ? newSectionForm.title.replace(/\bportfolio\b/gi, "").trim() ||
+                            newSectionForm.title
+                          : "e.g. Bridal Editorial"
                       }
+                      value={newSectionForm.navLabel}
+                      onChange={(e) => {
+                        setNewSectionError(null);
+                        setNewSectionForm((prev) => ({ ...prev, navLabel: e.target.value }));
+                      }}
                       className="admin-input"
                     />
                   </div>
@@ -2405,10 +2415,16 @@ export default function AdminPanel() {
                   <span>LIVE URL &amp; NAVBAR LINK:</span>
                   <strong>
                     /portfolio/
-                    {slugifySectionName(newSectionForm.navLabel || newSectionForm.title) ||
+                    {slugifySectionName(newSectionForm.title || newSectionForm.navLabel) ||
                       "your-page-slug"}
                   </strong>
                 </div>
+
+                {newSectionError && (
+                  <div className="admin-auth-error-banner" role="alert">
+                    <span>{newSectionError}</span>
+                  </div>
+                )}
 
                 <div className="admin-field-grid-2">
                   <div className="admin-field">
