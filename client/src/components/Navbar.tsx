@@ -1,3 +1,9 @@
+import {
+  getCustomSections,
+  subscribeToPortfolioUpdates,
+  syncPortfoliosFromConvex,
+  type CustomPortfolioSection
+} from "@/lib/portfolioStore";
 import { AnimatePresence, motion } from "framer-motion";
 import { ArrowUpRight, ChevronDown, Menu, X } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -12,6 +18,17 @@ export default function Navbar({ variant = "dark" }: NavbarProps) {
   const [isScrolled, setIsScrolled] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [dropdownHover, setDropdownHover] = useState(false);
+  const [customSections, setCustomSections] = useState<CustomPortfolioSection[]>(() =>
+    getCustomSections()
+  );
+
+  // Sync custom portfolio sections globally from Convex on every page load
+  useEffect(() => {
+    void syncPortfoliosFromConvex();
+    return subscribeToPortfolioUpdates(() => {
+      setCustomSections(getCustomSections());
+    });
+  }, []);
 
   useEffect(() => {
     const handleScroll = () => {
@@ -36,6 +53,16 @@ export default function Navbar({ variant = "dark" }: NavbarProps) {
     };
   }, [mobileMenuOpen]);
 
+  const portfolioSubItems = [
+    { href: "/portfolio/videography", label: "Videography" },
+    { href: "/portfolio/photography", label: "Photography" },
+    ...customSections.map((sec) => ({
+      href: `/portfolio/${sec.slug}`,
+      label: sec.navLabel || sec.title
+    })),
+    { href: "/portfolio", label: "Full Archive" }
+  ];
+
   const navLinks = [
     { href: "/", label: "Home" },
     { href: "/about", label: "About" },
@@ -43,11 +70,7 @@ export default function Navbar({ variant = "dark" }: NavbarProps) {
       href: "/portfolio",
       label: "Portfolio",
       hasDropdown: true,
-      subItems: [
-        { href: "/portfolio/videography", label: "Videography" },
-        { href: "/portfolio/photography", label: "Photography" },
-        { href: "/portfolio", label: "Full Archive" }
-      ]
+      subItems: portfolioSubItems
     },
     { href: "/investment", label: "Investment" },
     { href: "/journal", label: "Journal" },
@@ -57,7 +80,9 @@ export default function Navbar({ variant = "dark" }: NavbarProps) {
   return (
     <>
       <header
-        className={`starline-global-header ${isScrolled ? "is-scrolled" : ""} ${mobileMenuOpen ? "is-menu-open" : ""} variant-${variant}`}
+        className={`starline-global-header ${isScrolled ? "is-scrolled" : ""} ${
+          mobileMenuOpen ? "is-menu-open" : ""
+        } variant-${variant}`}
       >
         <div className="starline-header-inner">
           <Link href="/" className="starline-brand-box">
@@ -89,7 +114,9 @@ export default function Navbar({ variant = "dark" }: NavbarProps) {
                   >
                     <Link
                       href={link.href}
-                      className={`starline-nav-link dropdown-trigger ${isCurrent ? "is-active" : ""}`}
+                      className={`starline-nav-link dropdown-trigger ${
+                        isCurrent ? "is-active" : ""
+                      }`}
                     >
                       <span>{link.label}</span>
                       <ChevronDown
@@ -111,7 +138,9 @@ export default function Navbar({ variant = "dark" }: NavbarProps) {
                             <Link
                               key={sub.href}
                               href={sub.href}
-                              className={`nav-dropdown-item ${location === sub.href ? "is-active" : ""}`}
+                              className={`nav-dropdown-item ${
+                                location === sub.href ? "is-active" : ""
+                              }`}
                             >
                               <span>{sub.label}</span>
                             </Link>
@@ -182,7 +211,9 @@ export default function Navbar({ variant = "dark" }: NavbarProps) {
                             <Link
                               key={sub.href}
                               href={sub.href}
-                              className={`starline-mob-subitem ${location === sub.href ? "is-active" : ""}`}
+                              className={`starline-mob-subitem ${
+                                location === sub.href ? "is-active" : ""
+                              }`}
                               onClick={() => setMobileMenuOpen(false)}
                             >
                               <span>— {sub.label}</span>

@@ -34,12 +34,54 @@ export interface VideoFilmItem {
   focalPoint?: string;
 }
 
+export interface CustomPortfolioItem {
+  id: string;
+  title: string;
+  subtitle: string;
+  category: string;
+  location: string;
+  medium: string;
+  year: string;
+  image: string;
+  focalPoint?: string;
+}
+
+export interface CustomPortfolioSection {
+  id: string;
+  slug: string;
+  navLabel: string;
+  title: string;
+  kicker: string;
+  subtitle: string;
+  heroImage: string;
+  layoutMode: "portrait" | "widescreen";
+  categories: string[];
+  createdAt: number;
+}
+
 export const PORTFOLIO_CATEGORIES: PortfolioCategory[] = [
   "Estates & Coastal",
   "California & West",
   "Mountain & Desert",
   "Intimate & Editorial"
 ];
+
+export const RESERVED_PORTFOLIO_SLUGS = new Set([
+  "photography",
+  "videography",
+  "wedding-photography-portfolio",
+  "wedding-videography-portfolio",
+  "admin",
+  "admin-panel",
+  "about",
+  "contact",
+  "journal",
+  "investment",
+  "pricing",
+  "collections",
+  "portfolio",
+  "404"
+]);
 
 export const DEFAULT_PHOTOGRAPHY_ITEMS: PhotoItem[] = [
   {
@@ -215,7 +257,12 @@ export const DEFAULT_VIDEOGRAPHY_ITEMS: VideoFilmItem[] = [
 
 const PHOTO_STORAGE_KEY = "starline_atelier_photography_v1";
 const VIDEO_STORAGE_KEY = "starline_atelier_videography_v1";
+const CUSTOM_SECTIONS_INDEX_KEY = "starline_atelier_custom_sections_v1";
+const CUSTOM_ITEMS_PREFIX = "starline_atelier_custom_items_v1_";
 const PORTFOLIO_UPDATE_EVENT = "starline:portfolio-updated";
+
+const CONVEX_CUSTOM_INDEX_SECTION = "custom_sections_index";
+const CONVEX_CUSTOM_ITEMS_PREFIX = "custom_page_";
 
 function safeParse<T>(raw: string | null, fallback: T): T {
   if (!raw) return fallback;
@@ -227,12 +274,21 @@ function safeParse<T>(raw: string | null, fallback: T): T {
   }
 }
 
+export function slugifySectionName(input: string): string {
+  return input
+    .toLowerCase()
+    .trim()
+    .replace(/['"&+]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
 /**
  * Convex HTTP Cloud Sync Helpers (`Convex_URL` from Vercel env)
- * Uses Convex's standard HTTP `/api/query` and `/api/mutation` endpoints
- * with optimistic localStorage caching for zero-latency reads.
+ * Each section is stored under its own Convex `section` key so individual
+ * pages never collide or exceed Convex's 1MB per-document limit.
  */
-async function pullFromConvexCloud<T>(section: "photography" | "videography"): Promise<T[] | null> {
+async function pullFromConvexCloud<T>(sectionKey: string): Promise<T[] | null> {
   const convexUrl = getConvexUrl();
   if (!convexUrl) return null;
 
@@ -242,7 +298,7 @@ async function pullFromConvexCloud<T>(section: "photography" | "videography"): P
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         path: "portfolio:getPortfolio",
-        args: { section },
+        args: { section: sectionKey },
         format: "json"
       })
     });
@@ -258,11 +314,20 @@ async function pullFromConvexCloud<T>(section: "photography" | "videography"): P
 }
 
 async function pushToConvexCloud<T>(
-  section: "photography" | "videography",
+  sectionKey: string,
   items: T[]
-): Promise<boolean> {
+): Promise<{ ok: boolean; error?: string }> {
   const convexUrl = getConvexUrl();
-  if (!convexUrl) return false;
+  if (!convexUrl) return { ok: false };
+
+  const serialized = JSON.stringify(items);
+  // Convex documents have a 1MB ceiling; warn before failing
+  if (serialized.length > 950_000) {
+    return {
+      ok: false,
+      error: "Section data exceeds 1MB cloud document limit. Please remove an image or use smaller files."
+    };
+  }
 
   try {
     const response = await fetch(`${convexUrl}/api/mutation`, {
@@ -271,20 +336,29 @@ async function pushToConvexCloud<T>(
       body: JSON.stringify({
         path: "portfolio:savePortfolio",
         args: {
-          section,
-          itemsJson: JSON.stringify(items)
+          section: sectionKey,
+          itemsJson: serialized
         },
         format: "json"
       })
     });
-    if (!response.ok) return false;
-    const payload = (await response.json()) as { status?: string };
-    return payload?.status === "success";
-  } catch {
-    return false;
+    if (!response.ok) {
+      return { ok: false, error: `Convex HTTP ${response.status}` };
+    }
+    const payload = (await response.json()) as { status?: string; errorMessage?: string };
+    if (payload?.status === "success") {
+      return { ok: true };
+    }
+    return { ok: false, error: payload?.errorMessage || "Convex mutation error" };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "Network error" };
   }
 }
 
+/**
+ * Syncs global portfolio index (Custom Sections list + Photography + Videography)
+ * Called inside Navbar so every visitor on any page immediately gets custom Navbar links.
+ */
 export async function syncPortfoliosFromConvex(): Promise<{
   connected: boolean;
   convexUrl: string;
@@ -295,12 +369,17 @@ export async function syncPortfoliosFromConvex(): Promise<{
   }
 
   try {
-    const [remotePhotos, remoteVideos] = await Promise.all([
+    const [remoteCustomIndex, remotePhotos, remoteVideos] = await Promise.all([
+      pullFromConvexCloud<CustomPortfolioSection>(CONVEX_CUSTOM_INDEX_SECTION),
       pullFromConvexCloud<PhotoItem>("photography"),
       pullFromConvexCloud<VideoFilmItem>("videography")
     ]);
 
     let changed = false;
+    if (remoteCustomIndex !== null) {
+      window.localStorage.setItem(CUSTOM_SECTIONS_INDEX_KEY, JSON.stringify(remoteCustomIndex));
+      changed = true;
+    }
     if (remotePhotos && remotePhotos.length > 0) {
       window.localStorage.setItem(PHOTO_STORAGE_KEY, JSON.stringify(remotePhotos));
       changed = true;
@@ -316,6 +395,44 @@ export async function syncPortfoliosFromConvex(): Promise<{
   } catch {
     return { connected: true, convexUrl };
   }
+}
+
+/**
+ * Syncs a specific custom section's metadata + items from Convex Cloud on cold page visit
+ * so direct visitor links (`/portfolio/:slug`) never flash a false 404.
+ */
+export async function syncCustomSectionFromConvex(slug: string): Promise<{
+  section: CustomPortfolioSection | null;
+  items: CustomPortfolioItem[];
+}> {
+  const normalizedSlug = slug.trim().toLowerCase();
+  const convexUrl = getConvexUrl();
+
+  if (convexUrl && typeof window !== "undefined") {
+    try {
+      const [remoteIndex, remoteItems] = await Promise.all([
+        pullFromConvexCloud<CustomPortfolioSection>(CONVEX_CUSTOM_INDEX_SECTION),
+        pullFromConvexCloud<CustomPortfolioItem>(`${CONVEX_CUSTOM_ITEMS_PREFIX}${normalizedSlug}`)
+      ]);
+
+      if (remoteIndex !== null) {
+        window.localStorage.setItem(CUSTOM_SECTIONS_INDEX_KEY, JSON.stringify(remoteIndex));
+      }
+      if (remoteItems !== null) {
+        window.localStorage.setItem(
+          `${CUSTOM_ITEMS_PREFIX}${normalizedSlug}`,
+          JSON.stringify(remoteItems)
+        );
+      }
+      window.dispatchEvent(new CustomEvent(PORTFOLIO_UPDATE_EVENT));
+    } catch {
+      // Fall back to local cache
+    }
+  }
+
+  const section = getCustomSectionBySlug(normalizedSlug);
+  const items = getCustomSectionItems(normalizedSlug);
+  return { section, items };
 }
 
 export function getPhotographyItems(): PhotoItem[] {
@@ -348,6 +465,138 @@ export function saveVideographyItems(items: VideoFilmItem[]): void {
   void pushToConvexCloud("videography", items);
 }
 
+/* ============================================================================
+   CUSTOM PORTFOLIO SECTIONS & ITEMS MANAGEMENT
+   ============================================================================ */
+export function getCustomSections(): CustomPortfolioSection[] {
+  if (typeof window === "undefined") return [];
+  return safeParse<CustomPortfolioSection[]>(
+    window.localStorage.getItem(CUSTOM_SECTIONS_INDEX_KEY),
+    []
+  );
+}
+
+export function getCustomSectionBySlug(slug: string): CustomPortfolioSection | null {
+  const normalized = slug.trim().toLowerCase();
+  const sections = getCustomSections();
+  return sections.find((s) => s.slug.toLowerCase() === normalized) || null;
+}
+
+export function saveCustomSections(
+  sections: CustomPortfolioSection[]
+): Promise<{ ok: boolean; error?: string }> {
+  if (typeof window === "undefined") return Promise.resolve({ ok: false });
+  window.localStorage.setItem(CUSTOM_SECTIONS_INDEX_KEY, JSON.stringify(sections));
+  window.dispatchEvent(new CustomEvent(PORTFOLIO_UPDATE_EVENT));
+  return pushToConvexCloud(CONVEX_CUSTOM_INDEX_SECTION, sections);
+}
+
+export function getCustomSectionItems(slug: string): CustomPortfolioItem[] {
+  if (typeof window === "undefined") return [];
+  const normalized = slug.trim().toLowerCase();
+  return safeParse<CustomPortfolioItem[]>(
+    window.localStorage.getItem(`${CUSTOM_ITEMS_PREFIX}${normalized}`),
+    []
+  );
+}
+
+export function saveCustomSectionItems(
+  slug: string,
+  items: CustomPortfolioItem[]
+): Promise<{ ok: boolean; error?: string }> {
+  if (typeof window === "undefined") return Promise.resolve({ ok: false });
+  const normalized = slug.trim().toLowerCase();
+  window.localStorage.setItem(`${CUSTOM_ITEMS_PREFIX}${normalized}`, JSON.stringify(items));
+  window.dispatchEvent(new CustomEvent(PORTFOLIO_UPDATE_EVENT));
+  return pushToConvexCloud(`${CONVEX_CUSTOM_ITEMS_PREFIX}${normalized}`, items);
+}
+
+export async function createCustomPortfolioSection(input: {
+  title: string;
+  navLabel?: string;
+  kicker?: string;
+  subtitle?: string;
+  heroImage?: string;
+  layoutMode: "portrait" | "widescreen";
+  categoriesInput?: string;
+}): Promise<{
+  success: boolean;
+  section?: CustomPortfolioSection;
+  error?: string;
+}> {
+  const cleanTitle = input.title.trim();
+  if (!cleanTitle) {
+    return { success: false, error: "Please enter a title for the new portfolio page." };
+  }
+
+  const slug = slugifySectionName(input.navLabel?.trim() || cleanTitle);
+  if (!slug || slug.length < 2) {
+    return { success: false, error: "Please enter a valid page name (at least 2 letters)." };
+  }
+
+  if (RESERVED_PORTFOLIO_SLUGS.has(slug)) {
+    return {
+      success: false,
+      error: `"${slug}" is a reserved system route. Please choose a different page name.`
+    };
+  }
+
+  const existing = getCustomSections();
+  if (existing.some((s) => s.slug === slug)) {
+    return {
+      success: false,
+      error: `A portfolio page with URL "/portfolio/${slug}" already exists.`
+    };
+  }
+
+  const parsedCategories = (input.categoriesInput || "")
+    .split(",")
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  const categories =
+    parsedCategories.length > 0
+      ? parsedCategories
+      : ["Signature Commissions", "Editorial & Portraits", "Destination Stories"];
+
+  const newSection: CustomPortfolioSection = {
+    id: `sec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    slug,
+    navLabel: (input.navLabel?.trim() || cleanTitle).slice(0, 32),
+    title: cleanTitle,
+    kicker: (input.kicker?.trim() || `STARLINE ATELIER // ${cleanTitle.toUpperCase()}`).slice(
+      0,
+      80
+    ),
+    subtitle:
+      input.subtitle?.trim() ||
+      "Living heirlooms of natural light, quiet grace, and bespoke editorial storytelling",
+    heroImage:
+      input.heroImage?.trim() ||
+      "https://images.unsplash.com/photo-1519741497674-611481863552?q=80&w=2000&auto=format&fit=crop",
+    layoutMode: input.layoutMode,
+    categories,
+    createdAt: Date.now()
+  };
+
+  const updatedSections = [...existing, newSection];
+  saveCustomSectionItems(slug, []);
+  await saveCustomSections(updatedSections);
+
+  return { success: true, section: newSection };
+}
+
+export async function deleteCustomPortfolioSection(slug: string): Promise<void> {
+  if (typeof window === "undefined") return;
+  const normalized = slug.trim().toLowerCase();
+  const updated = getCustomSections().filter((s) => s.slug !== normalized);
+  window.localStorage.removeItem(`${CUSTOM_ITEMS_PREFIX}${normalized}`);
+  await Promise.all([
+    saveCustomSections(updated),
+    pushToConvexCloud(`${CONVEX_CUSTOM_ITEMS_PREFIX}${normalized}`, [])
+  ]);
+}
+
 export function resetPhotographyToDefaults(): PhotoItem[] {
   savePhotographyItems(DEFAULT_PHOTOGRAPHY_ITEMS);
   return DEFAULT_PHOTOGRAPHY_ITEMS;
@@ -370,9 +619,66 @@ export function subscribeToPortfolioUpdates(callback: () => void): () => void {
 }
 
 /**
- * Optimizes a dropped or selected image File into a crisp, web-ready data URL
- * (max 1600px on longest side, 0.85 quality) so multiple high-res photos
- * store reliably in Convex/localStorage and render instantaneously without layout shift.
+ * Uploads an optimized image Blob directly to Convex File Storage CDN if available,
+ * returning a permanent short CDN URL (~80 bytes) so neither Convex's 1MB document limit
+ * nor browser localStorage's 5MB limit can ever be exceeded. Falls back to Data URL if offline.
+ */
+async function uploadBlobToConvexStorage(blob: Blob, fallbackDataUrl: string): Promise<string> {
+  const convexUrl = getConvexUrl();
+  if (!convexUrl) return fallbackDataUrl;
+
+  try {
+    // 1. Request a signed upload URL from Convex
+    const urlRes = await fetch(`${convexUrl}/api/mutation`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "portfolio:generateUploadUrl",
+        args: {},
+        format: "json"
+      })
+    });
+    if (!urlRes.ok) return fallbackDataUrl;
+    const urlPayload = (await urlRes.json()) as { status?: string; value?: string };
+    if (urlPayload?.status !== "success" || !urlPayload.value) {
+      return fallbackDataUrl;
+    }
+
+    // 2. POST binary image blob to Convex storage
+    const uploadRes = await fetch(urlPayload.value, {
+      method: "POST",
+      headers: { "Content-Type": blob.type || "image/jpeg" },
+      body: blob
+    });
+    if (!uploadRes.ok) return fallbackDataUrl;
+    const { storageId } = (await uploadRes.json()) as { storageId?: string };
+    if (!storageId) return fallbackDataUrl;
+
+    // 3. Resolve permanent public CDN URL for storageId
+    const cdnRes = await fetch(`${convexUrl}/api/mutation`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "portfolio:getImageUrl",
+        args: { storageId },
+        format: "json"
+      })
+    });
+    if (!cdnRes.ok) return fallbackDataUrl;
+    const cdnPayload = (await cdnRes.json()) as { status?: string; value?: string };
+    if (cdnPayload?.status === "success" && cdnPayload.value) {
+      return cdnPayload.value;
+    }
+    return fallbackDataUrl;
+  } catch {
+    return fallbackDataUrl;
+  }
+}
+
+/**
+ * Optimizes a dropped or selected image File into a crisp, web-ready image
+ * (max 1500px on longest side, 0.85 quality) and uploads it to Convex File Storage CDN
+ * (with automatic Data URL fallback) so unlimited photos can be added without layout shift or quota issues.
  */
 export function processUploadedImageFile(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -388,7 +694,7 @@ export function processUploadedImageFile(file: File): Promise<string> {
       const img = new Image();
       img.onerror = () => reject(new Error("Corrupted or unsupported image file."));
       img.onload = () => {
-        const MAX_DIM = 1600;
+        const MAX_DIM = 1500;
         let { width, height } = img;
 
         if (width > MAX_DIM || height > MAX_DIM) {
@@ -414,9 +720,18 @@ export function processUploadedImageFile(file: File): Promise<string> {
         ctx.imageSmoothingQuality = "high";
         ctx.drawImage(img, 0, 0, width, height);
 
-        // shortcut: 1600px JPEG @ 0.85 keeps photos ~140KB so Convex documents and localStorage hold 30+ frames cleanly
-        const optimized = canvas.toDataURL("image/jpeg", 0.85);
-        resolve(optimized);
+        const optimizedDataUrl = canvas.toDataURL("image/jpeg", 0.84);
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) {
+              resolve(optimizedDataUrl);
+              return;
+            }
+            void uploadBlobToConvexStorage(blob, optimizedDataUrl).then(resolve);
+          },
+          "image/jpeg",
+          0.84
+        );
       };
       img.src = dataUrl;
     };

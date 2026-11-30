@@ -10,17 +10,26 @@ import {
   verifyAndLoginAdmin
 } from "@/lib/adminAuth";
 import {
+  createCustomPortfolioSection,
+  deleteCustomPortfolioSection,
   formatTitleFromFilename,
+  getCustomSectionItems,
+  getCustomSections,
   getPhotographyItems,
   getVideographyItems,
   PORTFOLIO_CATEGORIES,
   processUploadedImageFile,
   resetPhotographyToDefaults,
   resetVideographyToDefaults,
+  saveCustomSectionItems,
   savePhotographyItems,
   saveVideographyItems,
+  slugifySectionName,
   subscribeToPortfolioUpdates,
+  syncCustomSectionFromConvex,
   syncPortfoliosFromConvex,
+  type CustomPortfolioItem,
+  type CustomPortfolioSection,
   type PhotoItem,
   type PortfolioCategory,
   type VideoFilmItem
@@ -37,8 +46,10 @@ import {
   Eye,
   EyeOff,
   Film,
+  FolderPlus,
   ImagePlus,
   KeyRound,
+  Layers,
   Lock,
   LogOut,
   MapPin,
@@ -53,8 +64,6 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Link } from "wouter";
-
-type ActiveSection = "photography" | "videography";
 
 export default function AdminPanel() {
   // Authentication state
@@ -71,6 +80,28 @@ export default function AdminPanel() {
   const [newPassInput, setNewPassInput] = useState("");
   const [confirmPassInput, setConfirmPassInput] = useState("");
 
+  // Create New Portfolio Page / Section modal state
+  const [isNewSectionModalOpen, setIsNewSectionModalOpen] = useState(false);
+  const [newSectionForm, setNewSectionForm] = useState<{
+    title: string;
+    navLabel: string;
+    kicker: string;
+    subtitle: string;
+    heroImage: string;
+    layoutMode: "portrait" | "widescreen";
+    categoriesInput: string;
+  }>({
+    title: "",
+    navLabel: "",
+    kicker: "",
+    subtitle: "Living heirlooms of natural light, quiet grace, and bespoke editorial storytelling",
+    heroImage: "",
+    layoutMode: "portrait",
+    categoriesInput: "Signature Commissions, Editorial & Portraits, Destination Stories"
+  });
+  const [isDraggingHeroDrop, setIsDraggingHeroDrop] = useState(false);
+  const heroFileInputRef = useRef<HTMLInputElement>(null);
+
   // Convex Cloud status
   const [convexStatus, setConvexStatus] = useState<{
     connected: boolean;
@@ -80,9 +111,30 @@ export default function AdminPanel() {
     convexUrl: getConvexUrl()
   }));
 
-  const [activeSection, setActiveSection] = useState<ActiveSection>("photography");
+  // Active Section: "photography" | "videography" | custom section slug
+  const [activeSection, setActiveSection] = useState<string>(() => {
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      const q = params.get("section");
+      if (q) return q;
+    }
+    return "photography";
+  });
+
   const [photos, setPhotos] = useState<PhotoItem[]>(() => getPhotographyItems());
   const [videos, setVideos] = useState<VideoFilmItem[]>(() => getVideographyItems());
+  const [customSections, setCustomSections] = useState<CustomPortfolioSection[]>(() =>
+    getCustomSections()
+  );
+  const [customItemsMap, setCustomItemsMap] = useState<Record<string, CustomPortfolioItem[]>>(
+    () => {
+      const map: Record<string, CustomPortfolioItem[]> = {};
+      for (const sec of getCustomSections()) {
+        map[sec.slug] = getCustomSectionItems(sec.slug);
+      }
+      return map;
+    }
+  );
 
   // Drag & Drop state for main upload zone
   const [isDraggingZone, setIsDraggingZone] = useState(false);
@@ -143,19 +195,55 @@ export default function AdminPanel() {
     focalPoint: "center center"
   });
 
+  // Staged new Custom Section item state
+  const [customDraft, setCustomDraft] = useState<{
+    title: string;
+    subtitle: string;
+    location: string;
+    category: string;
+    medium: string;
+    year: string;
+    image: string;
+    focalPoint: string;
+  }>({
+    title: "",
+    subtitle: "Bespoke editorial storytelling & natural light",
+    location: "Dallas, Texas",
+    category: "Signature Commissions",
+    medium: "35mm Portra 400 + Medium Format",
+    year: "2026",
+    image: "",
+    focalPoint: "center center"
+  });
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const replaceInputRef = useRef<HTMLInputElement>(null);
   const [replacingCardId, setReplacingCardId] = useState<string | null>(null);
 
-  // Subscribe to Auth & Portfolio updates and sync with Convex Cloud
+  const refreshAllLocalState = () => {
+    setPhotos(getPhotographyItems());
+    setVideos(getVideographyItems());
+    const secs = getCustomSections();
+    setCustomSections(secs);
+    const nextMap: Record<string, CustomPortfolioItem[]> = {};
+    for (const sec of secs) {
+      nextMap[sec.slug] = getCustomSectionItems(sec.slug);
+    }
+    setCustomItemsMap(nextMap);
+  };
+
   useEffect(() => {
-    void syncPortfoliosFromConvex().then((res) => {
+    void syncPortfoliosFromConvex().then(async (res) => {
       setConvexStatus(res);
+      const secs = getCustomSections();
+      for (const sec of secs) {
+        await syncCustomSectionFromConvex(sec.slug);
+      }
+      refreshAllLocalState();
     });
 
     const unsubPortfolio = subscribeToPortfolioUpdates(() => {
-      setPhotos(getPhotographyItems());
-      setVideos(getVideographyItems());
+      refreshAllLocalState();
     });
     const unsubAuth = subscribeToAdminAuth(() => {
       setIsAuthenticated(isAdminAuthenticated());
@@ -167,7 +255,26 @@ export default function AdminPanel() {
     };
   }, []);
 
-  // Lockout countdown ticker when locked out
+  // When switching to a custom section, ensure customDraft.category defaults to its first category
+  const activeCustomSection =
+    activeSection !== "photography" && activeSection !== "videography"
+      ? customSections.find((s) => s.slug === activeSection) || null
+      : null;
+
+  useEffect(() => {
+    if (activeCustomSection) {
+      const defaultCat = activeCustomSection.categories[0] || "Signature Commissions";
+      setCustomDraft((prev) => ({
+        ...prev,
+        category: activeCustomSection.categories.includes(prev.category)
+          ? prev.category
+          : defaultCat
+      }));
+      void syncCustomSectionFromConvex(activeCustomSection.slug);
+    }
+  }, [activeSection, activeCustomSection?.slug]);
+
+  // Lockout countdown ticker
   useEffect(() => {
     if (!lockoutState.isLocked) return;
     const timer = setInterval(() => {
@@ -224,6 +331,43 @@ export default function AdminPanel() {
     toast.success("Atelier Master Passcode updated.");
   };
 
+  // Create New Portfolio Section Handler
+  const handleCreateNewSection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await createCustomPortfolioSection(newSectionForm);
+    if (!res.success || !res.section) {
+      toast.error(res.error || "Could not create portfolio section.");
+      return;
+    }
+
+    refreshAllLocalState();
+    setActiveSection(res.section.slug);
+    setIsNewSectionModalOpen(false);
+    setNewSectionForm({
+      title: "",
+      navLabel: "",
+      kicker: "",
+      subtitle:
+        "Living heirlooms of natural light, quiet grace, and bespoke editorial storytelling",
+      heroImage: "",
+      layoutMode: "portrait",
+      categoriesInput: "Signature Commissions, Editorial & Portraits, Destination Stories"
+    });
+    toast.success(
+      `Created live portfolio page "${res.section.navLabel}" (/portfolio/${res.section.slug}).`
+    );
+  };
+
+  const handleDeleteActiveCustomSection = async () => {
+    if (!activeCustomSection) return;
+    const targetName = activeCustomSection.title;
+    const targetSlug = activeCustomSection.slug;
+    await deleteCustomPortfolioSection(targetSlug);
+    refreshAllLocalState();
+    setActiveSection("photography");
+    toast.success(`Deleted portfolio page "${targetName}".`);
+  };
+
   // Process files dropped or selected into the main add zone
   const handleFilesAddedToZone = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList).filter((f) => f.type.startsWith("image/"));
@@ -260,7 +404,7 @@ export default function AdminPanel() {
               newItems.length === 1 ? "photograph" : "photographs"
             } to Photography Portfolio.`
           );
-        } else {
+        } else if (activeSection === "videography") {
           const newFilms: VideoFilmItem[] = [];
           for (const file of files) {
             const optimizedDataUrl = await processUploadedImageFile(file);
@@ -291,6 +435,39 @@ export default function AdminPanel() {
               newFilms.length === 1 ? "commission cover" : "commission covers"
             } to Videography Portfolio.`
           );
+        } else if (activeCustomSection) {
+          const existingCustom = customItemsMap[activeCustomSection.slug] || [];
+          const newCustomItems: CustomPortfolioItem[] = [];
+          for (const file of files) {
+            const optimizedDataUrl = await processUploadedImageFile(file);
+            newCustomItems.push({
+              id: `citem-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              title: formatTitleFromFilename(file.name),
+              subtitle:
+                customDraft.subtitle || "Bespoke editorial storytelling & natural light",
+              location: customDraft.location || "Dallas, Texas",
+              category:
+                customDraft.category ||
+                activeCustomSection.categories[0] ||
+                "Signature Commissions",
+              medium: customDraft.medium || "35mm Portra 400 + Medium Format",
+              year: customDraft.year || "2026",
+              image: optimizedDataUrl,
+              focalPoint: customDraft.focalPoint
+            });
+          }
+          const updated = [...newCustomItems, ...existingCustom];
+          const cloudRes = await saveCustomSectionItems(activeCustomSection.slug, updated);
+          refreshAllLocalState();
+          if (cloudRes.error) {
+            toast.warning(`Saved locally, but cloud sync reported: ${cloudRes.error}`);
+          } else {
+            toast.success(
+              `Published ${newCustomItems.length} ${
+                newCustomItems.length === 1 ? "frame" : "frames"
+              } to ${activeCustomSection.navLabel}.`
+            );
+          }
         }
       } else {
         const file = files[0];
@@ -306,7 +483,7 @@ export default function AdminPanel() {
           toast.success(
             "Photograph staged & calibrated. Click 'Publish to Photography' to go live."
           );
-        } else {
+        } else if (activeSection === "videography") {
           setVideoDraft((prev) => ({
             ...prev,
             coverImage: optimizedDataUrl,
@@ -314,6 +491,15 @@ export default function AdminPanel() {
           }));
           toast.success(
             "Cinema cover staged & calibrated. Click 'Publish to Videography' to go live."
+          );
+        } else if (activeCustomSection) {
+          setCustomDraft((prev) => ({
+            ...prev,
+            image: optimizedDataUrl,
+            title: prev.title.trim() ? prev.title : suggestedTitle
+          }));
+          toast.success(
+            `Frame staged for ${activeCustomSection.navLabel}. Click 'Publish' to go live.`
           );
         }
       }
@@ -401,6 +587,50 @@ export default function AdminPanel() {
     }
   };
 
+  const handlePublishCustomItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeCustomSection) return;
+    if (!customDraft.image.trim()) {
+      toast.error("Please drag and drop an image (or enter an image URL) first.");
+      return;
+    }
+
+    const existingItems = customItemsMap[activeCustomSection.slug] || [];
+    const newItem: CustomPortfolioItem = {
+      id: `citem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: customDraft.title.trim() || `${activeCustomSection.navLabel} Commission`,
+      subtitle:
+        customDraft.subtitle.trim() || "Bespoke editorial storytelling & natural light",
+      location: customDraft.location.trim() || "Dallas, Texas",
+      category:
+        customDraft.category ||
+        activeCustomSection.categories[0] ||
+        "Signature Commissions",
+      medium: customDraft.medium.trim() || "35mm Portra 400 + Medium Format",
+      year: customDraft.year.trim() || "2026",
+      image: customDraft.image.trim(),
+      focalPoint: customDraft.focalPoint
+    };
+
+    try {
+      const updated = [newItem, ...existingItems];
+      const cloudRes = await saveCustomSectionItems(activeCustomSection.slug, updated);
+      refreshAllLocalState();
+      setCustomDraft((prev) => ({
+        ...prev,
+        title: "",
+        image: ""
+      }));
+      if (cloudRes.error) {
+        toast.warning(`Saved locally, but cloud sync reported: ${cloudRes.error}`);
+      } else {
+        toast.success(`Added to live "${activeCustomSection.navLabel}" page.`);
+      }
+    } catch {
+      toast.error("Storage limit reached. Delete an older item or use a smaller image.");
+    }
+  };
+
   const handleReplaceCardImage = async (cardId: string, file: File) => {
     setIsProcessingImage(true);
     try {
@@ -410,13 +640,21 @@ export default function AdminPanel() {
         savePhotographyItems(updated);
         setPhotos(updated);
         toast.success("Photograph updated in live gallery.");
-      } else {
+      } else if (activeSection === "videography") {
         const updated = videos.map((v) =>
           v.id === cardId ? { ...v, coverImage: optimized } : v
         );
         saveVideographyItems(updated);
         setVideos(updated);
         toast.success("Videography cover image updated in live gallery.");
+      } else if (activeCustomSection) {
+        const existing = customItemsMap[activeCustomSection.slug] || [];
+        const updated = existing.map((item) =>
+          item.id === cardId ? { ...item, image: optimized } : item
+        );
+        await saveCustomSectionItems(activeCustomSection.slug, updated);
+        refreshAllLocalState();
+        toast.success(`Image updated in "${activeCustomSection.navLabel}".`);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not replace image.");
@@ -461,6 +699,26 @@ export default function AdminPanel() {
     });
   };
 
+  const handleDeleteCustomItem = (id: string) => {
+    if (!activeCustomSection) return;
+    const slug = activeCustomSection.slug;
+    const existing = customItemsMap[slug] || [];
+    const target = existing.find((i) => i.id === id);
+    const previous = [...existing];
+    const updated = existing.filter((i) => i.id !== id);
+    void saveCustomSectionItems(slug, updated);
+    refreshAllLocalState();
+    toast.success(`Removed "${target?.title || "Frame"}" from ${activeCustomSection.navLabel}.`, {
+      action: {
+        label: "Undo",
+        onClick: () => {
+          void saveCustomSectionItems(slug, previous);
+          refreshAllLocalState();
+        }
+      }
+    });
+  };
+
   const handleMovePhoto = (index: number, direction: -1 | 1) => {
     const targetIdx = index + direction;
     if (targetIdx < 0 || targetIdx >= photos.length) return;
@@ -481,6 +739,19 @@ export default function AdminPanel() {
     setVideos(copy);
   };
 
+  const handleMoveCustomItem = (index: number, direction: -1 | 1) => {
+    if (!activeCustomSection) return;
+    const slug = activeCustomSection.slug;
+    const existing = customItemsMap[slug] || [];
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= existing.length) return;
+    const copy = [...existing];
+    const [moved] = copy.splice(index, 1);
+    copy.splice(targetIdx, 0, moved);
+    void saveCustomSectionItems(slug, copy);
+    refreshAllLocalState();
+  };
+
   const handleUpdatePhotoField = (id: string, field: keyof PhotoItem, value: string) => {
     const updated = photos.map((p) => (p.id === id ? { ...p, [field]: value } : p));
     savePhotographyItems(updated);
@@ -493,12 +764,27 @@ export default function AdminPanel() {
     setVideos(updated);
   };
 
+  const handleUpdateCustomItemField = (
+    id: string,
+    field: keyof CustomPortfolioItem,
+    value: string
+  ) => {
+    if (!activeCustomSection) return;
+    const slug = activeCustomSection.slug;
+    const existing = customItemsMap[slug] || [];
+    const updated = existing.map((item) =>
+      item.id === id ? { ...item, [field]: value } : item
+    );
+    void saveCustomSectionItems(slug, updated);
+    refreshAllLocalState();
+  };
+
   const handleResetSection = () => {
     if (activeSection === "photography") {
       const defaults = resetPhotographyToDefaults();
       setPhotos(defaults);
       toast.success("Photography archive restored to studio default collection.");
-    } else {
+    } else if (activeSection === "videography") {
       const defaults = resetVideographyToDefaults();
       setVideos(defaults);
       toast.success("Videography archive restored to studio default collection.");
@@ -506,7 +792,25 @@ export default function AdminPanel() {
   };
 
   const activeDraftImage =
-    activeSection === "photography" ? photoDraft.image : videoDraft.coverImage;
+    activeSection === "photography"
+      ? photoDraft.image
+      : activeSection === "videography"
+      ? videoDraft.coverImage
+      : customDraft.image;
+
+  const activeLiveUrl =
+    activeSection === "photography"
+      ? "/portfolio/photography"
+      : activeSection === "videography"
+      ? "/portfolio/videography"
+      : `/portfolio/${activeSection}`;
+
+  const activeSectionDisplayName =
+    activeSection === "photography"
+      ? "Photography"
+      : activeSection === "videography"
+      ? "Videography"
+      : activeCustomSection?.navLabel || "Custom Page";
 
   /* =========================================================================
      PROTECTED AUTHENTICATION GATE (RENDERED WHEN SESSION IS LOCKED)
@@ -532,8 +836,8 @@ export default function AdminPanel() {
               </span>
               <h1 className="admin-auth-title">Director Authentication</h1>
               <p className="admin-auth-subtitle">
-                Enter the Studio Master Passcode to unlock the Photography &amp; Videography
-                archive curation console.
+                Enter the Studio Master Passcode to unlock the Photography, Videography &amp;
+                Custom Portfolio archive curation console.
               </p>
             </div>
 
@@ -616,6 +920,10 @@ export default function AdminPanel() {
     );
   }
 
+  const activeCustomItems = activeCustomSection
+    ? customItemsMap[activeCustomSection.slug] || []
+    : [];
+
   /* =========================================================================
      AUTHENTICATED CURATORIAL ADMIN CONSOLE
      ========================================================================= */
@@ -645,6 +953,24 @@ export default function AdminPanel() {
         onChange={(e) => {
           if (e.target.files && e.target.files[0] && replacingCardId) {
             handleReplaceCardImage(replacingCardId, e.target.files[0]);
+            e.target.value = "";
+          }
+        }}
+      />
+      <input
+        ref={heroFileInputRef}
+        type="file"
+        accept="image/*"
+        className="sr-only"
+        onChange={async (e) => {
+          if (e.target.files && e.target.files[0]) {
+            try {
+              const optimized = await processUploadedImageFile(e.target.files[0]);
+              setNewSectionForm((prev) => ({ ...prev, heroImage: optimized }));
+              toast.success("Hero banner image calibrated.");
+            } catch (err) {
+              toast.error(err instanceof Error ? err.message : "Could not process hero image.");
+            }
             e.target.value = "";
           }
         }}
@@ -682,14 +1008,21 @@ export default function AdminPanel() {
 
               <h1 className="admin-hero-title">Portfolio Editorial Studio</h1>
               <p className="admin-hero-subtitle">
-                Curate, drag-and-drop, and sequence high-resolution frames across your live
-                Photography and Videography exhibition galleries with automatic aspect-ratio
-                calibration.
+                Curate, drag-and-drop, and create dedicated portfolio exhibition pages across your
+                live Photography, Videography, and Custom Category collections.
               </p>
             </div>
 
             <div className="admin-hero-right-col">
               <div className="admin-security-bar">
+                <button
+                  type="button"
+                  className="admin-security-btn is-create-page"
+                  onClick={() => setIsNewSectionModalOpen(true)}
+                >
+                  <FolderPlus size={13} />
+                  <span>+ NEW PORTFOLIO PAGE</span>
+                </button>
                 <button
                   type="button"
                   className="admin-security-btn"
@@ -725,13 +1058,25 @@ export default function AdminPanel() {
                     <ArrowUpRight size={12} />
                   </Link>
                 </div>
+                <div className="admin-stat-box">
+                  <span className="admin-stat-label">CUSTOM PAGES</span>
+                  <span className="admin-stat-num">{customSections.length}</span>
+                  <button
+                    type="button"
+                    onClick={() => setIsNewSectionModalOpen(true)}
+                    className="admin-stat-link"
+                    style={{ background: "none", border: "none", padding: 0, textAlign: "left" }}
+                  >
+                    <span>+ CREATE NEW PAGE</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
         </section>
 
         {/* ===================================================================
-            2. DEDICATED SECTION SWITCHER BAR (PHOTOGRAPHY vs VIDEOGRAPHY)
+            2. DEDICATED SECTION SWITCHER BAR (PHOTOGRAPHY, VIDEOGRAPHY & CUSTOM PAGES)
             =================================================================== */}
         <section className="admin-nav-strip">
           <div className="admin-nav-strip-inner">
@@ -748,8 +1093,8 @@ export default function AdminPanel() {
                   setEditingId(null);
                 }}
               >
-                <Camera size={16} />
-                <span>01 // PHOTOGRAPHY PORTFOLIO</span>
+                <Camera size={15} />
+                <span>01 // PHOTOGRAPHY</span>
                 <span className="admin-tab-count">{photos.length}</span>
               </button>
 
@@ -765,37 +1110,76 @@ export default function AdminPanel() {
                   setEditingId(null);
                 }}
               >
-                <Film size={16} />
-                <span>02 // VIDEOGRAPHY PORTFOLIO</span>
+                <Film size={15} />
+                <span>02 // VIDEOGRAPHY</span>
                 <span className="admin-tab-count">{videos.length}</span>
+              </button>
+
+              {customSections.map((sec, idx) => {
+                const count = (customItemsMap[sec.slug] || []).length;
+                const numLabel = String(idx + 3).padStart(2, "0");
+                return (
+                  <button
+                    key={sec.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeSection === sec.slug}
+                    className={`admin-section-tab ${
+                      activeSection === sec.slug ? "is-active" : ""
+                    }`}
+                    onClick={() => {
+                      setActiveSection(sec.slug);
+                      setEditingId(null);
+                    }}
+                  >
+                    <Layers size={15} />
+                    <span>
+                      {numLabel} // {sec.navLabel.toUpperCase()}
+                    </span>
+                    <span className="admin-tab-count">{count}</span>
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                className="admin-new-section-tab-btn"
+                onClick={() => setIsNewSectionModalOpen(true)}
+                title="Create a new Portfolio category page"
+              >
+                <Plus size={14} />
+                <span>NEW PORTFOLIO PAGE</span>
               </button>
             </div>
 
             <div className="admin-strip-actions">
-              <Link
-                href={
-                  activeSection === "photography"
-                    ? "/portfolio/photography"
-                    : "/portfolio/videography"
-                }
-                className="admin-outline-pill-btn"
-              >
+              <Link href={activeLiveUrl} className="admin-outline-pill-btn">
                 <Eye size={13} />
-                <span>
-                  PREVIEW LIVE {activeSection === "photography" ? "PHOTOGRAPHY" : "VIDEOGRAPHY"}
-                </span>
+                <span>PREVIEW LIVE {activeSectionDisplayName.toUpperCase()}</span>
                 <ArrowUpRight size={13} />
               </Link>
 
-              <button
-                type="button"
-                onClick={handleResetSection}
-                className="admin-reset-btn"
-                title="Restore default studio items for this section"
-              >
-                <RotateCcw size={13} />
-                <span>RESTORE DEFAULTS</span>
-              </button>
+              {activeCustomSection ? (
+                <button
+                  type="button"
+                  onClick={handleDeleteActiveCustomSection}
+                  className="admin-reset-btn is-danger-outline"
+                  title={`Delete "${activeCustomSection.title}" portfolio page`}
+                >
+                  <Trash2 size={13} />
+                  <span>DELETE PAGE</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleResetSection}
+                  className="admin-reset-btn"
+                  title="Restore default studio items for this section"
+                >
+                  <RotateCcw size={13} />
+                  <span>RESTORE DEFAULTS</span>
+                </button>
+              )}
             </div>
           </div>
         </section>
@@ -811,14 +1195,14 @@ export default function AdminPanel() {
                 <div className="admin-panel-header-row">
                   <div>
                     <span className="admin-section-overline">
-                      {activeSection === "photography"
-                        ? "PHOTOGRAPHY // DRAG & DROP INGEST"
-                        : "VIDEOGRAPHY // DRAG & DROP INGEST"}
+                      {activeSectionDisplayName.toUpperCase()} // DRAG &amp; DROP INGEST
                     </span>
                     <h2 className="admin-panel-heading">
                       {activeSection === "photography"
                         ? "Add New Photography Frame"
-                        : "Add New Videography Commission"}
+                        : activeSection === "videography"
+                        ? "Add New Videography Commission"
+                        : `Add Frame to ${activeCustomSection?.title || "Page"}`}
                     </h2>
                   </div>
 
@@ -876,7 +1260,10 @@ export default function AdminPanel() {
                   {activeDraftImage ? (
                     <div
                       className={`admin-staged-preview-wrap ${
-                        activeSection === "photography" ? "is-photo-ratio" : "is-video-ratio"
+                        activeSection === "videography" ||
+                        activeCustomSection?.layoutMode === "widescreen"
+                          ? "is-video-ratio"
+                          : "is-photo-ratio"
                       }`}
                       onClick={(e) => e.stopPropagation()}
                     >
@@ -888,15 +1275,18 @@ export default function AdminPanel() {
                           objectPosition:
                             activeSection === "photography"
                               ? photoDraft.focalPoint
-                              : videoDraft.focalPoint
+                              : activeSection === "videography"
+                              ? videoDraft.focalPoint
+                              : customDraft.focalPoint
                         }}
                       />
                       <div className="admin-staged-overlay">
                         <div className="admin-staged-top-bar">
                           <span className="admin-staged-badge">
-                            {activeSection === "photography"
-                              ? "LOCKED 4:5 EDITORIAL FRAME"
-                              : "LOCKED 16:9.5 CINEMA FRAME"}
+                            {activeSection === "videography" ||
+                            activeCustomSection?.layoutMode === "widescreen"
+                              ? "LOCKED 16:9.5 WIDESCREEN FRAME"
+                              : "LOCKED 4:5 EDITORIAL FRAME"}
                           </span>
                           <div className="admin-staged-actions">
                             <button
@@ -913,8 +1303,10 @@ export default function AdminPanel() {
                               onClick={() => {
                                 if (activeSection === "photography") {
                                   setPhotoDraft((p) => ({ ...p, image: "" }));
-                                } else {
+                                } else if (activeSection === "videography") {
                                   setVideoDraft((v) => ({ ...v, coverImage: "" }));
+                                } else {
+                                  setCustomDraft((c) => ({ ...c, image: "" }));
                                 }
                               }}
                               aria-label="Clear staged image"
@@ -929,12 +1321,16 @@ export default function AdminPanel() {
                             <MapPin size={11} />
                             {activeSection === "photography"
                               ? photoDraft.location || "Dallas, Texas"
-                              : videoDraft.location || "Dallas, Texas"}
+                              : activeSection === "videography"
+                              ? videoDraft.location || "Dallas, Texas"
+                              : customDraft.location || "Dallas, Texas"}
                           </span>
                           <h4 className="admin-staged-title">
                             {(activeSection === "photography"
                               ? photoDraft.title
-                              : videoDraft.title) || "Untitled Editorial Commission"}
+                              : activeSection === "videography"
+                              ? videoDraft.title
+                              : customDraft.title) || "Untitled Editorial Commission"}
                           </h4>
                         </div>
                       </div>
@@ -947,9 +1343,7 @@ export default function AdminPanel() {
                       <h3 className="admin-dropzone-title">
                         {isProcessingImage
                           ? "Calibrating Optical Frame..."
-                          : `Drag & Drop ${
-                              activeSection === "photography" ? "Photography" : "Videography"
-                            } Images Here`}
+                          : `Drag & Drop ${activeSectionDisplayName} Images Here`}
                       </h3>
                       <p className="admin-dropzone-desc">
                         Drop single or multiple high-resolution files (JPEG, PNG, WebP, AVIF) or{" "}
@@ -1087,7 +1481,7 @@ export default function AdminPanel() {
                       <span>PUBLISH TO PHOTOGRAPHY PORTFOLIO</span>
                     </button>
                   </form>
-                ) : (
+                ) : activeSection === "videography" ? (
                   <form onSubmit={handlePublishVideo} className="admin-editorial-form">
                     <div className="admin-form-header">
                       <span className="admin-section-overline">CINEMA SPECIFICATION</span>
@@ -1219,6 +1613,129 @@ export default function AdminPanel() {
                       <span>PUBLISH TO VIDEOGRAPHY PORTFOLIO</span>
                     </button>
                   </form>
+                ) : (
+                  <form onSubmit={handlePublishCustomItem} className="admin-editorial-form">
+                    <div className="admin-form-header">
+                      <span className="admin-section-overline">
+                        CUSTOM EXHIBITION // {activeCustomSection?.navLabel.toUpperCase()}
+                      </span>
+                      <h3 className="admin-form-title">
+                        {activeCustomSection?.title} Metadata
+                      </h3>
+                    </div>
+
+                    <div className="admin-field-grid-2">
+                      <div className="admin-field">
+                        <label className="admin-label">FRAME / STORY TITLE</label>
+                        <input
+                          type="text"
+                          placeholder="e.g. Rosewood Mansion Bridal Portrait"
+                          value={customDraft.title}
+                          onChange={(e) =>
+                            setCustomDraft((prev) => ({ ...prev, title: e.target.value }))
+                          }
+                          className="admin-input"
+                        />
+                      </div>
+
+                      <div className="admin-field">
+                        <label className="admin-label">LOCATION</label>
+                        <input
+                          type="text"
+                          placeholder="e.g. Dallas, Texas"
+                          value={customDraft.location}
+                          onChange={(e) =>
+                            setCustomDraft((prev) => ({ ...prev, location: e.target.value }))
+                          }
+                          className="admin-input"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="admin-field-grid-3">
+                      <div className="admin-field">
+                        <label className="admin-label">PAGE FILTER CATEGORY</label>
+                        <select
+                          value={customDraft.category}
+                          onChange={(e) =>
+                            setCustomDraft((prev) => ({ ...prev, category: e.target.value }))
+                          }
+                          className="admin-select"
+                        >
+                          {(activeCustomSection?.categories || ["Signature Commissions"]).map(
+                            (cat) => (
+                              <option key={cat} value={cat}>
+                                {cat}
+                              </option>
+                            )
+                          )}
+                        </select>
+                      </div>
+
+                      <div className="admin-field">
+                        <label className="admin-label">MEDIUM / CAMERA</label>
+                        <input
+                          type="text"
+                          placeholder="e.g. 35mm Portra 400 + Leica"
+                          value={customDraft.medium}
+                          onChange={(e) =>
+                            setCustomDraft((prev) => ({ ...prev, medium: e.target.value }))
+                          }
+                          className="admin-input"
+                        />
+                      </div>
+
+                      <div className="admin-field">
+                        <label className="admin-label">ALIGNMENT FOCAL POINT</label>
+                        <select
+                          value={customDraft.focalPoint}
+                          onChange={(e) =>
+                            setCustomDraft((prev) => ({ ...prev, focalPoint: e.target.value }))
+                          }
+                          className="admin-select"
+                        >
+                          <option value="center center">Center Balanced (Default)</option>
+                          <option value="center 20%">Upper Portrait (Faces / Heads)</option>
+                          <option value="center 80%">Lower Horizon</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="admin-field-grid-2">
+                      <div className="admin-field">
+                        <label className="admin-label">EDITORIAL SUBTITLE</label>
+                        <input
+                          type="text"
+                          placeholder="e.g. Natural light, quiet grace & bespoke storytelling"
+                          value={customDraft.subtitle}
+                          onChange={(e) =>
+                            setCustomDraft((prev) => ({ ...prev, subtitle: e.target.value }))
+                          }
+                          className="admin-input"
+                        />
+                      </div>
+
+                      <div className="admin-field">
+                        <label className="admin-label">OR PASTE DIRECT IMAGE URL</label>
+                        <input
+                          type="text"
+                          placeholder="https://... or /wd1.jpg (optional if dropped)"
+                          value={customDraft.image.startsWith("data:") ? "" : customDraft.image}
+                          onChange={(e) =>
+                            setCustomDraft((prev) => ({ ...prev, image: e.target.value }))
+                          }
+                          className="admin-input"
+                        />
+                      </div>
+                    </div>
+
+                    <button type="submit" className="admin-publish-btn">
+                      <Plus size={15} />
+                      <span>
+                        PUBLISH TO {activeCustomSection?.navLabel.toUpperCase()} PAGE
+                      </span>
+                    </button>
+                  </form>
                 )}
               </div>
             </div>
@@ -1233,14 +1750,16 @@ export default function AdminPanel() {
             <div className="admin-archive-header">
               <div>
                 <span className="admin-section-overline">
-                  {activeSection === "photography"
-                    ? "LIVE PHOTOGRAPHY EXHIBITION // MANAGE FRAMES"
-                    : "LIVE VIDEOGRAPHY EXHIBITION // MANAGE COMMISSIONS"}
+                  LIVE {activeSectionDisplayName.toUpperCase()} EXHIBITION // MANAGE FRAMES
                 </span>
                 <h2 className="admin-archive-title">
                   {activeSection === "photography"
                     ? `Active Photography Gallery (${photos.length})`
-                    : `Active Videography Gallery (${videos.length})`}
+                    : activeSection === "videography"
+                    ? `Active Videography Gallery (${videos.length})`
+                    : `Active ${activeCustomSection?.title || "Custom"} Gallery (${
+                        activeCustomItems.length
+                      })`}
                 </h2>
               </div>
               <p className="admin-archive-tip">
@@ -1420,7 +1939,7 @@ export default function AdminPanel() {
                   })}
                 </AnimatePresence>
               </div>
-            ) : (
+            ) : activeSection === "videography" ? (
               <div className="admin-cards-grid is-video-grid">
                 <AnimatePresence initial={false}>
                   {videos.map((film, idx) => {
@@ -1604,10 +2123,417 @@ export default function AdminPanel() {
                   })}
                 </AnimatePresence>
               </div>
+            ) : activeCustomItems.length === 0 ? (
+              <div className="custom-portfolio-empty-state">
+                <div className="admin-dropzone-icon-ring">
+                  <ImagePlus size={24} strokeWidth={1.4} />
+                </div>
+                <h3 className="custom-portfolio-empty-title">
+                  No Images Added to {activeCustomSection?.title} Yet
+                </h3>
+                <p className="custom-portfolio-empty-desc">
+                  Drag and drop single or multiple images into the ingest zone above to populate
+                  this live page (`/portfolio/{activeCustomSection?.slug}`).
+                </p>
+              </div>
+            ) : (
+              <div
+                className={`admin-cards-grid ${
+                  activeCustomSection?.layoutMode === "widescreen"
+                    ? "is-video-grid"
+                    : "is-photo-grid"
+                }`}
+              >
+                <AnimatePresence initial={false}>
+                  {activeCustomItems.map((item, idx) => {
+                    const isEditing = editingId === item.id;
+                    const isCardDragOver = dragOverCardId === item.id;
+
+                    return (
+                      <motion.div
+                        key={item.id}
+                        layout
+                        initial={{ opacity: 0, scale: 0.96 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        exit={{ opacity: 0, scale: 0.95 }}
+                        transition={{ duration: 0.22, ease: [0.23, 1, 0.32, 1] }}
+                        className={`admin-item-card ${isCardDragOver ? "is-drop-target" : ""}`}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (dragOverCardId !== item.id) setDragOverCardId(item.id);
+                        }}
+                        onDragLeave={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (dragOverCardId === item.id) setDragOverCardId(null);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDragOverCardId(null);
+                          if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+                            handleReplaceCardImage(item.id, e.dataTransfer.files[0]);
+                          }
+                        }}
+                      >
+                        <div
+                          className={`admin-card-media ${
+                            activeCustomSection?.layoutMode === "widescreen"
+                              ? "is-video-frame"
+                              : "is-photo-frame"
+                          }`}
+                        >
+                          <img
+                            src={item.image}
+                            alt={item.title}
+                            className="admin-card-img"
+                            style={{ objectPosition: item.focalPoint || "center center" }}
+                            loading="lazy"
+                          />
+                          <div className="admin-card-badges">
+                            <span className="admin-index-pill">
+                              #{String(idx + 1).padStart(2, "0")}
+                            </span>
+                            <span className="admin-cat-pill">{item.category}</span>
+                          </div>
+
+                          <div className="admin-card-drop-hint">
+                            <Upload size={16} />
+                            <span>DROP NEW IMAGE TO REPLACE</span>
+                          </div>
+                        </div>
+
+                        <div className="admin-card-body">
+                          {isEditing ? (
+                            <div className="admin-inline-edit-box">
+                              <input
+                                type="text"
+                                value={item.title}
+                                onChange={(e) =>
+                                  handleUpdateCustomItemField(item.id, "title", e.target.value)
+                                }
+                                className="admin-inline-input"
+                                placeholder="Title"
+                              />
+                              <input
+                                type="text"
+                                value={item.location}
+                                onChange={(e) =>
+                                  handleUpdateCustomItemField(item.id, "location", e.target.value)
+                                }
+                                className="admin-inline-input"
+                                placeholder="Location"
+                              />
+                              <input
+                                type="text"
+                                value={item.medium}
+                                onChange={(e) =>
+                                  handleUpdateCustomItemField(item.id, "medium", e.target.value)
+                                }
+                                className="admin-inline-input"
+                                placeholder="Medium"
+                              />
+                              <select
+                                value={item.focalPoint || "center center"}
+                                onChange={(e) =>
+                                  handleUpdateCustomItemField(
+                                    item.id,
+                                    "focalPoint",
+                                    e.target.value
+                                  )
+                                }
+                                className="admin-inline-select"
+                              >
+                                <option value="center center">Alignment: Center</option>
+                                <option value="center 20%">Alignment: Top / Portrait</option>
+                                <option value="center 80%">Alignment: Bottom</option>
+                              </select>
+                            </div>
+                          ) : (
+                            <div className="admin-card-info">
+                              <h3 className="admin-card-title">{item.title}</h3>
+                              <p className="admin-card-sub">
+                                {item.location} • {item.medium}
+                              </p>
+                            </div>
+                          )}
+
+                          <div className="admin-card-toolbar">
+                            <div className="admin-order-btns">
+                              <button
+                                type="button"
+                                className="admin-icon-btn"
+                                onClick={() => handleMoveCustomItem(idx, -1)}
+                                disabled={idx === 0}
+                                title="Move earlier"
+                                aria-label="Move earlier"
+                              >
+                                <ArrowUp size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="admin-icon-btn"
+                                onClick={() => handleMoveCustomItem(idx, 1)}
+                                disabled={idx === activeCustomItems.length - 1}
+                                title="Move later"
+                                aria-label="Move later"
+                              >
+                                <ArrowDown size={13} />
+                              </button>
+                            </div>
+
+                            <div className="admin-action-btns">
+                              <button
+                                type="button"
+                                className="admin-action-chip"
+                                onClick={() => {
+                                  setReplacingCardId(item.id);
+                                  replaceInputRef.current?.click();
+                                }}
+                                title="Upload replacement image"
+                              >
+                                <Upload size={12} />
+                                <span>REPLACE</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                className={`admin-action-chip ${isEditing ? "is-active" : ""}`}
+                                onClick={() => setEditingId(isEditing ? null : item.id)}
+                              >
+                                {isEditing ? <Check size={12} /> : <Edit3 size={12} />}
+                                <span>{isEditing ? "DONE" : "EDIT"}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                className="admin-action-chip is-danger"
+                                onClick={() => handleDeleteCustomItem(item.id)}
+                                title="Delete image"
+                              >
+                                <Trash2 size={12} />
+                                <span>DELETE</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </motion.div>
+                    );
+                  })}
+                </AnimatePresence>
+              </div>
             )}
           </div>
         </section>
       </main>
+
+      {/* ===================================================================
+          CREATE NEW PORTFOLIO PAGE / SECTION MODAL
+          =================================================================== */}
+      <AnimatePresence>
+        {isNewSectionModalOpen && (
+          <motion.div
+            className="starline-lightbox-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setIsNewSectionModalOpen(false)}
+          >
+            <motion.div
+              className="admin-create-section-modal-card"
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="admin-security-modal-header">
+                <div>
+                  <span className="admin-section-overline">
+                    STARLINE ATELIER // PORTFOLIO ARCHITECT
+                  </span>
+                  <h3 className="admin-form-title">Create New Portfolio Page</h3>
+                </div>
+                <button
+                  type="button"
+                  className="admin-icon-btn"
+                  onClick={() => setIsNewSectionModalOpen(false)}
+                  aria-label="Close modal"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <form onSubmit={handleCreateNewSection} className="admin-security-modal-form">
+                <div className="admin-field-grid-2">
+                  <div className="admin-field">
+                    <label className="admin-label">PAGE / EXHIBITION TITLE *</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Bridal Editorial Portfolio"
+                      value={newSectionForm.title}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setNewSectionForm((prev) => ({
+                          ...prev,
+                          title: val,
+                          navLabel: prev.navLabel ? prev.navLabel : val.replace(/portfolio/i, "").trim()
+                        }));
+                      }}
+                      className="admin-input"
+                      required
+                      autoFocus
+                    />
+                  </div>
+
+                  <div className="admin-field">
+                    <label className="admin-label">NAVBAR MENU LABEL (SHORT)</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Bridal Editorial"
+                      value={newSectionForm.navLabel}
+                      onChange={(e) =>
+                        setNewSectionForm((prev) => ({ ...prev, navLabel: e.target.value }))
+                      }
+                      className="admin-input"
+                    />
+                  </div>
+                </div>
+
+                <div className="admin-url-preview-pill">
+                  <span>LIVE URL &amp; NAVBAR LINK:</span>
+                  <strong>
+                    /portfolio/
+                    {slugifySectionName(newSectionForm.navLabel || newSectionForm.title) ||
+                      "your-page-slug"}
+                  </strong>
+                </div>
+
+                <div className="admin-field-grid-2">
+                  <div className="admin-field">
+                    <label className="admin-label">GALLERY GRID ALIGNMENT STYLE</label>
+                    <select
+                      value={newSectionForm.layoutMode}
+                      onChange={(e) =>
+                        setNewSectionForm((prev) => ({
+                          ...prev,
+                          layoutMode: e.target.value as "portrait" | "widescreen"
+                        }))
+                      }
+                      className="admin-select"
+                    >
+                      <option value="portrait">
+                        3-Column Locked 4:5 Portrait Grid (Like Photography)
+                      </option>
+                      <option value="widescreen">
+                        2-Column Locked 16:9.5 Widescreen Grid (Like Videography)
+                      </option>
+                    </select>
+                  </div>
+
+                  <div className="admin-field">
+                    <label className="admin-label">HERO KICKER OVERLINE</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. STARLINE ATELIER // 35MM ARCHIVE"
+                      value={newSectionForm.kicker}
+                      onChange={(e) =>
+                        setNewSectionForm((prev) => ({ ...prev, kicker: e.target.value }))
+                      }
+                      className="admin-input"
+                    />
+                  </div>
+                </div>
+
+                <div className="admin-field">
+                  <label className="admin-label">HERO SUBTITLE</label>
+                  <input
+                    type="text"
+                    value={newSectionForm.subtitle}
+                    onChange={(e) =>
+                      setNewSectionForm((prev) => ({ ...prev, subtitle: e.target.value }))
+                    }
+                    className="admin-input"
+                  />
+                </div>
+
+                <div className="admin-field">
+                  <label className="admin-label">
+                    FILTER BAR SUB-CATEGORIES (COMMA SEPARATED)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Signature Commissions, Editorial & Portraits, Destination Stories"
+                    value={newSectionForm.categoriesInput}
+                    onChange={(e) =>
+                      setNewSectionForm((prev) => ({ ...prev, categoriesInput: e.target.value }))
+                    }
+                    className="admin-input"
+                  />
+                </div>
+
+                {/* Hero Banner Drag & Drop or URL */}
+                <div className="admin-field">
+                  <label className="admin-label">
+                    PAGE HERO BANNER IMAGE (DRAG &amp; DROP OR OPTIONAL URL)
+                  </label>
+                  <div
+                    className={`admin-hero-mini-dropzone ${
+                      isDraggingHeroDrop ? "is-dragging" : ""
+                    }`}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setIsDraggingHeroDrop(true);
+                    }}
+                    onDragLeave={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setIsDraggingHeroDrop(false);
+                    }}
+                    onDrop={async (e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setIsDraggingHeroDrop(false);
+                      if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+                        try {
+                          const optimized = await processUploadedImageFile(e.dataTransfer.files[0]);
+                          setNewSectionForm((prev) => ({ ...prev, heroImage: optimized }));
+                          toast.success("Hero banner image calibrated.");
+                        } catch (err) {
+                          toast.error(
+                            err instanceof Error ? err.message : "Could not process image."
+                          );
+                        }
+                      }
+                    }}
+                    onClick={() => heroFileInputRef.current?.click()}
+                  >
+                    {newSectionForm.heroImage ? (
+                      <div className="admin-hero-mini-preview">
+                        <img src={newSectionForm.heroImage} alt="Hero Cover Preview" />
+                        <span>✓ Custom Hero Cover Ready (Click or Drop to Change)</span>
+                      </div>
+                    ) : (
+                      <span>
+                        <Upload size={14} style={{ display: "inline", marginRight: "6px" }} />
+                        Drag &amp; drop a Hero Banner photo here, or click to browse (uses default
+                        atelier banner if left blank)
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <button type="submit" className="admin-publish-btn">
+                  <FolderPlus size={15} />
+                  <span>CREATE LIVE PORTFOLIO PAGE &amp; START ADDING IMAGES</span>
+                </button>
+              </form>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* ===================================================================
           CHANGE MASTER PASSCODE MODAL
