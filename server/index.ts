@@ -6,7 +6,11 @@ import { fileURLToPath } from "url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// In-memory inquiry store for runtime logging
+// Bounded in-memory inquiry ring buffer (prevents unbounded heap growth)
+const MAX_INQUIRIES_LOG = 200;
+const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const RATE_LIMIT_MAX_REQUESTS = 20;
+
 interface InquirySubmission {
   id: string;
   name: string;
@@ -24,14 +28,31 @@ interface InquirySubmission {
 }
 
 const inquiriesLog: InquirySubmission[] = [];
+const ipBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function clampStr(val: unknown, maxLen: number): string {
+  return String(val ?? "").trim().slice(0, maxLen);
+}
+
+function isRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const entry = ipBuckets.get(ip);
+  if (!entry || now > entry.resetAt) {
+    if (ipBuckets.size > 5000) ipBuckets.clear();
+    ipBuckets.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > RATE_LIMIT_MAX_REQUESTS;
+}
 
 async function startServer() {
   const app = express();
   const server = createServer(app);
 
-  // Body parsing middleware
-  app.use(express.json({ limit: "1mb" }));
-  app.use(express.urlencoded({ extended: true, limit: "1mb" }));
+  // Body parsing middleware (tightened from 1mb to 64kb for form JSON payloads)
+  app.use(express.json({ limit: "64kb" }));
+  app.use(express.urlencoded({ extended: true, limit: "64kb" }));
 
   // Health check API
   app.get("/api/health", (_req, res) => {
@@ -44,6 +65,14 @@ async function startServer() {
 
   // Contact Inquiries API
   app.post("/api/inquiries", async (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+    if (isRateLimited(clientIp)) {
+      return res.status(429).json({
+        success: false,
+        error: "Too many inquiry requests. Please wait a few minutes before trying again."
+      });
+    }
+
     try {
       const {
         name,
@@ -62,29 +91,35 @@ async function startServer() {
       if (!name || !email || !contactNumber || !eventDate || !eventDetails) {
         return res.status(400).json({
           success: false,
-          error: "Required fields missing. Please provide name, email, contact number, event date, and celebration details."
+          error:
+            "Required fields missing. Please provide name, email, contact number, event date, and celebration details."
         });
       }
 
       const inquiryId = `str_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
       const newInquiry: InquirySubmission = {
         id: inquiryId,
-        name: String(name).trim(),
-        email: String(email).trim().toLowerCase(),
-        contactNumber: String(contactNumber).trim(),
-        eventDate: String(eventDate).trim(),
-        service: String(service || "Dual Atelier (Photography + Cinematography)").trim(),
-        eventDetails: String(eventDetails).trim(),
-        planner: planner ? String(planner).trim() : undefined,
-        whatYouLike: whatYouLike ? String(whatYouLike).trim() : undefined,
-        instagram: instagram ? String(instagram).trim() : undefined,
-        referralSource: referralSource ? String(referralSource).trim() : undefined,
+        name: clampStr(name, 160),
+        email: clampStr(email, 200).toLowerCase(),
+        contactNumber: clampStr(contactNumber, 40),
+        eventDate: clampStr(eventDate, 80),
+        service: clampStr(service || "Dual Atelier (Photography + Cinematography)", 160),
+        eventDetails: clampStr(eventDetails, 4000),
+        planner: planner ? clampStr(planner, 160) : undefined,
+        whatYouLike: whatYouLike ? clampStr(whatYouLike, 1000) : undefined,
+        instagram: instagram ? clampStr(instagram, 100) : undefined,
+        referralSource: referralSource ? clampStr(referralSource, 160) : undefined,
         createdAt: new Date().toISOString(),
-        ip: req.ip || req.socket.remoteAddress
+        ip: clientIp
       };
 
       inquiriesLog.push(newInquiry);
-      console.log(`[INQUIRY RECEIVED] [${newInquiry.id}] From: ${newInquiry.name} <${newInquiry.email}> for ${newInquiry.eventDate}`);
+      if (inquiriesLog.length > MAX_INQUIRIES_LOG) {
+        inquiriesLog.shift();
+      }
+      console.log(
+        `[INQUIRY RECEIVED] [${newInquiry.id}] From: ${newInquiry.name} <${newInquiry.email}> for ${newInquiry.eventDate}`
+      );
 
       // Optional webhook forwarding if configured in environment
       const webhookUrl = process.env.CONTACT_WEBHOOK_URL;
@@ -96,7 +131,10 @@ async function startServer() {
             body: JSON.stringify(newInquiry)
           });
         } catch (webhookErr) {
-          console.warn("[WEBHOOK WARNING] Failed to forward inquiry to external webhook:", webhookErr);
+          console.warn(
+            "[WEBHOOK WARNING] Failed to forward inquiry to external webhook:",
+            webhookErr
+          );
         }
       }
 
@@ -109,19 +147,30 @@ async function startServer() {
       console.error("[INQUIRY ERROR]", error);
       return res.status(500).json({
         success: false,
-        error: "Internal server error while recording inquiry. Please contact hello@starline.studio directly."
+        error:
+          "Internal server error while recording inquiry. Please contact hello@starline.studio directly."
       });
     }
   });
 
   // Newsletter Subscriptions API
   app.post("/api/newsletter", (req, res) => {
-    const { email, firstName, lastName } = req.body;
-    if (!email || !String(email).includes("@")) {
+    const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+    if (isRateLimited(clientIp)) {
+      return res.status(429).json({
+        success: false,
+        error: "Too many requests. Please try again later."
+      });
+    }
+
+    const email = clampStr(req.body?.email, 200);
+    const firstName = clampStr(req.body?.firstName, 100);
+    const lastName = clampStr(req.body?.lastName, 100);
+    if (!email || !email.includes("@")) {
       return res.status(400).json({ success: false, error: "Valid email address required." });
     }
 
-    console.log(`[NEWSLETTER SIGNUP] ${firstName || ""} ${lastName || ""} <${email}>`);
+    console.log(`[NEWSLETTER SIGNUP] ${firstName} ${lastName} <${email}>`);
     return res.status(200).json({
       success: true,
       message: "Subscribed to Starline Journal dispatch."

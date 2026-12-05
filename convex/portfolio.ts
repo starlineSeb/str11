@@ -1,5 +1,6 @@
 import { mutationGeneric as mutation, queryGeneric as query } from "convex/server";
 import { v } from "convex/values";
+import { requireAdminSession } from "./auth";
 
 export const getPortfolio = query({
   args: { section: v.string() },
@@ -20,13 +21,24 @@ export const getPortfolio = query({
 
 export const savePortfolio = mutation({
   args: {
+    sessionToken: v.string(),
     section: v.string(),
     itemsJson: v.string()
   },
   handler: async (ctx, args) => {
+    await requireAdminSession(ctx, args.sessionToken);
+
+    const section = args.section.trim();
+    if (!section || section.length > 100) {
+      throw new Error("Invalid portfolio section identifier.");
+    }
+    if (args.itemsJson.length > 980_000) {
+      throw new Error("Portfolio payload exceeds size limit.");
+    }
+
     const existing = await ctx.db
       .query("portfolio_collections")
-      .withIndex("by_section", (q: any) => q.eq("section", args.section))
+      .withIndex("by_section", (q: any) => q.eq("section", section))
       .first();
 
     if (existing) {
@@ -38,7 +50,7 @@ export const savePortfolio = mutation({
     }
 
     return await ctx.db.insert("portfolio_collections", {
-      section: args.section,
+      section,
       itemsJson: args.itemsJson,
       updatedAt: Date.now()
     });
@@ -46,15 +58,20 @@ export const savePortfolio = mutation({
 });
 
 export const generateUploadUrl = mutation({
-  args: {},
-  handler: async (ctx) => {
+  args: { sessionToken: v.string() },
+  handler: async (ctx, args) => {
+    await requireAdminSession(ctx, args.sessionToken);
     return await ctx.storage.generateUploadUrl();
   }
 });
 
 export const getImageUrl = mutation({
-  args: { storageId: v.string() },
+  args: {
+    sessionToken: v.string(),
+    storageId: v.string()
+  },
   handler: async (ctx, args) => {
+    await requireAdminSession(ctx, args.sessionToken);
     return await ctx.storage.getUrl(args.storageId as any);
   }
 });

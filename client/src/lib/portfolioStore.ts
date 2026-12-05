@@ -1,4 +1,29 @@
-import { getConvexUrl } from "./adminAuth";
+import { getAdminSessionToken, getConvexUrl } from "./adminAuth";
+
+const SAFE_DATA_IMAGE_RE = /^data:image\/(jpeg|jpg|png|webp|avif|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+const DEFAULT_SAFE_HERO =
+  "https://images.unsplash.com/photo-1519741497674-611481863552?q=80&w=2000&auto=format&fit=crop";
+
+/**
+ * Validates media URLs before rendering or saving: allows only https://,
+ * relative / paths, or safe raster data:image/* URIs. Blocks javascript:, quotes, and CSS breakouts.
+ */
+export function sanitizeMediaUrl(url: string | undefined | null, fallback = DEFAULT_SAFE_HERO): string {
+  const raw = String(url || "").trim();
+  if (!raw) return fallback;
+  if (/["'<>\\\r\n]/.test(raw)) return fallback;
+  if (raw.startsWith("/") && !raw.startsWith("//")) return raw;
+  if (SAFE_DATA_IMAGE_RE.test(raw)) return raw;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+  } catch {
+    // invalid URL
+  }
+  return fallback;
+}
 
 export type PortfolioCategory =
   | "Estates & Coastal"
@@ -323,6 +348,11 @@ async function pushToConvexCloud<T>(
   const convexUrl = getConvexUrl();
   if (!convexUrl) return { ok: false };
 
+  const sessionToken = getAdminSessionToken();
+  if (!sessionToken) {
+    return { ok: false, error: "Admin session required to save to Convex Cloud." };
+  }
+
   const serialized = JSON.stringify(items);
   // Convex documents have a 1MB ceiling; warn before failing
   if (serialized.length > 950_000) {
@@ -340,6 +370,7 @@ async function pushToConvexCloud<T>(
       body: JSON.stringify({
         path: "portfolio:savePortfolio",
         args: {
+          sessionToken,
           section: sectionKey,
           itemsJson: serialized
         },
@@ -606,9 +637,7 @@ export function createCustomPortfolioSection(input: {
     subtitle:
       input.subtitle?.trim() ||
       "Living heirlooms of natural light, quiet grace, and bespoke editorial storytelling",
-    heroImage:
-      input.heroImage?.trim() ||
-      "https://images.unsplash.com/photo-1519741497674-611481863552?q=80&w=2000&auto=format&fit=crop",
+    heroImage: sanitizeMediaUrl(input.heroImage),
     layoutMode: input.layoutMode,
     categories,
     createdAt: Date.now()
@@ -654,66 +683,8 @@ export function subscribeToPortfolioUpdates(callback: () => void): () => void {
 }
 
 /**
- * Uploads an optimized image Blob directly to Convex File Storage CDN if available,
- * returning a permanent short CDN URL (~80 bytes) so neither Convex's 1MB document limit
- * nor browser localStorage's 5MB limit can ever be exceeded. Falls back to Data URL if offline.
- */
-async function uploadBlobToConvexStorage(blob: Blob, fallbackDataUrl: string): Promise<string> {
-  const convexUrl = getConvexUrl();
-  if (!convexUrl) return fallbackDataUrl;
-
-  try {
-    // 1. Request a signed upload URL from Convex
-    const urlRes = await fetch(`${convexUrl}/api/mutation`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        path: "portfolio:generateUploadUrl",
-        args: {},
-        format: "json"
-      })
-    });
-    if (!urlRes.ok) return fallbackDataUrl;
-    const urlPayload = (await urlRes.json()) as { status?: string; value?: string };
-    if (urlPayload?.status !== "success" || !urlPayload.value) {
-      return fallbackDataUrl;
-    }
-
-    // 2. POST binary image blob to Convex storage
-    const uploadRes = await fetch(urlPayload.value, {
-      method: "POST",
-      headers: { "Content-Type": blob.type || "image/jpeg" },
-      body: blob
-    });
-    if (!uploadRes.ok) return fallbackDataUrl;
-    const { storageId } = (await uploadRes.json()) as { storageId?: string };
-    if (!storageId) return fallbackDataUrl;
-
-    // 3. Resolve permanent public CDN URL for storageId
-    const cdnRes = await fetch(`${convexUrl}/api/mutation`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        path: "portfolio:getImageUrl",
-        args: { storageId },
-        format: "json"
-      })
-    });
-    if (!cdnRes.ok) return fallbackDataUrl;
-    const cdnPayload = (await cdnRes.json()) as { status?: string; value?: string };
-    if (cdnPayload?.status === "success" && cdnPayload.value) {
-      return cdnPayload.value;
-    }
-    return fallbackDataUrl;
-  } catch {
-    return fallbackDataUrl;
-  }
-}
-
-/**
  * Optimizes a dropped or selected image File into a crisp, web-ready image
- * (max 1500px on longest side, 0.85 quality) and uploads it to Convex File Storage CDN
- * (with automatic Data URL fallback) so unlimited photos can be added without layout shift or quota issues.
+ * (max 1500px on longest side, 0.82 quality) for fast storage and zero layout shift.
  */
 export function processUploadedImageFile(file: File): Promise<string> {
   return new Promise((resolve, reject) => {

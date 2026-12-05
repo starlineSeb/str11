@@ -4,6 +4,7 @@ import { getConvexUrl, isAdminAuthenticated, subscribeToAdminAuth } from "@/lib/
 import {
   getCustomSectionBySlug,
   getCustomSectionItems,
+  sanitizeMediaUrl,
   subscribeToPortfolioUpdates,
   syncCustomSectionFromConvex,
   type CustomPortfolioItem,
@@ -212,11 +213,15 @@ export default function CustomPortfolioPage({ slug }: CustomPortfolioPageProps) 
             =================================================================== */}
         <section className="portfolio-hero-section" ref={heroRef}>
           <div className="portfolio-hero-bg-container">
-            <motion.div
+            <motion.img
+              src={sanitizeMediaUrl(section.heroImage)}
+              alt=""
+              aria-hidden="true"
               className="portfolio-hero-bg-img"
               style={{
                 y: heroParallax,
-                backgroundImage: `url('${section.heroImage}')`
+                objectFit: "cover",
+                objectPosition: "center 35%"
               }}
             />
             <div className="portfolio-hero-overlay" />

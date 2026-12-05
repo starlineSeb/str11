@@ -11,5 +11,10 @@ export default defineSchema({
     key: v.string(),
     value: v.string(),
     updatedAt: v.number()
-  }).index("by_key", ["key"])
+  }).index("by_key", ["key"]),
+  admin_sessions: defineTable({
+    token: v.string(),
+    createdAt: v.number(),
+    expiresAt: v.number()
+  }).index("by_token", ["token"])
 });

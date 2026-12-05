@@ -7,6 +7,7 @@ import {
   logoutAdmin,
   subscribeToAdminAuth,
   updateAdminPasscode,
+  validateSessionWithServer,
   verifyAndLoginAdmin
 } from "@/lib/adminAuth";
 import {
@@ -234,6 +235,13 @@ export default function AdminPanel() {
   };
 
   useEffect(() => {
+    // Re-verify any stored session token against Convex so tampered sessionStorage is rejected
+    if (isAdminAuthenticated()) {
+      void validateSessionWithServer().then((valid) => {
+        setIsAuthenticated(valid);
+      });
+    }
+
     void syncPortfoliosFromConvex().then(async (res) => {
       setConvexStatus(res);
       const secs = getCustomSections();
